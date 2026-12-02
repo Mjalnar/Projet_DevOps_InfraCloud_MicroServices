@@ -17,7 +17,7 @@
     "format:check": "prettier --check ."
   },
   "dependencies": {
-    "amqplib": "0.10.4",
+    "amqplib": "2.4.2",
     "express": "5.3.0"
   },
   "devDependencies": {
