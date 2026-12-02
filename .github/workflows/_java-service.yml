@@ -46,6 +46,17 @@ jobs:
           cache: maven
           cache-dependency-path: ${{ inputs.service }}/pom.xml
 
+      - name: Préparer Maven (wrapper, 3 tentatives)
+        # Le wrapper télécharge Maven depuis Maven Central au premier lancement ; ce téléchargement
+        # échoue parfois sur les runners partagés. On réessaie avant de conclure à un échec réel.
+        run: |
+          for attempt in 1 2 3; do
+            ./mvnw -B -q --version && exit 0
+            echo "::warning::Téléchargement de Maven échoué (tentative $attempt/3)"
+            sleep $((attempt * 15))
+          done
+          exit 1
+
       - name: Tests Maven
         run: ./mvnw -B test
 
@@ -76,6 +87,17 @@ jobs:
           java-version: '21'
           cache: maven
           cache-dependency-path: ${{ inputs.service }}/pom.xml
+
+      - name: Préparer Maven (wrapper, 3 tentatives)
+        # Le wrapper télécharge Maven depuis Maven Central au premier lancement ; ce téléchargement
+        # échoue parfois sur les runners partagés. On réessaie avant de conclure à un échec réel.
+        run: |
+          for attempt in 1 2 3; do
+            ./mvnw -B -q --version && exit 0
+            echo "::warning::Téléchargement de Maven échoué (tentative $attempt/3)"
+            sleep $((attempt * 15))
+          done
+          exit 1
 
       - name: Checkstyle
         run: ./mvnw -B checkstyle:check
