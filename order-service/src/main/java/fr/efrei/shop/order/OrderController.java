@@ -33,7 +33,8 @@ public class OrderController {
     @GetMapping("/{id}")
     public ShopOrder findById(@PathVariable Long id) {
         return repository.findById(id)
-                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Commande " + id + " introuvable"));
+                .orElseThrow(() -> new ResponseStatusException(
+                        HttpStatus.NOT_FOUND, "Commande " + id + " introuvable"));
     }
 
     /** Crée une commande : réserve le stock via product-service (REST) puis publie ORDER_CREATED (RabbitMQ). */
