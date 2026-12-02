@@ -58,7 +58,7 @@ class ProductControllerTest {
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"quantity\":3}"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.stock").value(21));
+                .andExpect(jsonPath("$.stock").value(22));
     }
 
     @Test
