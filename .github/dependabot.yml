@@ -1,5 +1,8 @@
 # Dependabot met à jour les SHA et digests épinglés via des pull requests ordinaires,
 # qui passent par toute la CI (tests, qualité, dependency review, politique supply chain).
+#
+# Pour limiter le bruit : une PR par groupe, et les montées de version MAJEURES qui demandent
+# une vraie migration (Spring Boot 4) sont ignorées : elles se feront dans une branche dédiée.
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -27,7 +30,16 @@ updates:
       - /order-service
     schedule:
       interval: weekly
+    ignore:
+      # Spring Boot 3 -> 4 est une migration (API, Jakarta, configuration), pas une simple mise à jour
+      - dependency-name: org.springframework.boot:spring-boot-starter-parent
+        update-types: [version-update:semver-major]
     groups:
+      # Checkstyle et son plugin évoluent ensemble, dans les deux services à la fois
+      checkstyle:
+        patterns:
+          - com.puppycrawl.tools:checkstyle
+          - org.apache.maven.plugins:maven-checkstyle-plugin
       maven:
         update-types: [minor, patch]
 
@@ -36,5 +48,10 @@ updates:
     schedule:
       interval: weekly
     groups:
+      # eslint et @eslint/js doivent toujours avoir la même version majeure
+      eslint:
+        patterns:
+          - eslint
+          - "@eslint/*"
       npm:
         update-types: [minor, patch]
