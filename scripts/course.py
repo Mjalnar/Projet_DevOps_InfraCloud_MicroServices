@@ -10,7 +10,9 @@ Usage : python scripts/course.py <commande>
   lint-java       Checkstyle sur les services Java
   lint-node       ESLint + vérification Prettier sur le service Node.js
   lint            lint-java puis lint-node
-  verify          test puis lint : reproduit localement les portes "tests" et "qualité" de la CI
+  supply-chain-policy  Échoue si une action distante n'est pas épinglée par SHA complet
+                       ou si un FROM n'a pas de digest sha256
+  verify          supply-chain-policy, test puis lint : reproduit les portes locales de la CI
   compose-up      Construit et démarre la stack Docker Compose
   compose-down    Arrête la stack Docker Compose
   smoke           Vérifie les endpoints de la stack démarrée et un scénario métier de bout en bout
@@ -119,9 +121,60 @@ def lint() -> None:
 
 
 def verify() -> None:
+    supply_chain_policy()
     test()
     lint()
     print("\nverify : toutes les portes tests et qualité sont vertes.")
+
+
+# --------------------------------------------------------------------------- Politique supply chain
+
+USES_RE = re.compile(r"^\s*-?\s*uses:\s*['\"]?([^\s'\"#]+)")
+FULL_SHA_RE = re.compile(r"@[0-9a-f]{40}$")
+FROM_RE = re.compile(r"^\s*FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+AS\s+(\S+))?", re.IGNORECASE)
+DIGEST_RE = re.compile(r"@sha256:[0-9a-f]{64}$")
+
+
+def policy_violations() -> list[str]:
+    """Actions distantes sans SHA complet et images FROM sans digest SHA-256."""
+    violations = []
+
+    for workflow in sorted((ROOT / ".github" / "workflows").glob("*.y*ml")):
+        for number, line in enumerate(workflow.read_text(encoding="utf-8").splitlines(), start=1):
+            match = USES_RE.match(line)
+            if not match:
+                continue
+            ref = match.group(1)
+            if ref.startswith("./"):  # workflow ou action locale : versionnée avec le dépôt
+                continue
+            if ref.startswith("docker://"):
+                if not DIGEST_RE.search(ref):
+                    violations.append(f"{workflow.relative_to(ROOT).as_posix()}:{number}: image docker:// sans digest : {ref}")
+            elif not FULL_SHA_RE.search(ref):
+                violations.append(f"{workflow.relative_to(ROOT).as_posix()}:{number}: action sans SHA complet : {ref}")
+
+    for dockerfile in sorted(ROOT.glob("*/Dockerfile")):
+        stages: set[str] = set()
+        for number, line in enumerate(dockerfile.read_text(encoding="utf-8").splitlines(), start=1):
+            match = FROM_RE.match(line)
+            if not match:
+                continue
+            image, alias = match.group(1), match.group(2)
+            if image.lower() not in stages and image != "scratch" and not DIGEST_RE.search(image):
+                violations.append(f"{dockerfile.relative_to(ROOT).as_posix()}:{number}: FROM sans digest sha256 : {image}")
+            if alias:
+                stages.add(alias.lower())
+
+    return violations
+
+
+def supply_chain_policy() -> None:
+    violations = policy_violations()
+    for violation in violations:
+        print(f"  [KO] {violation}")
+    if violations:
+        raise CommandFailed(f"{len(violations)} référence(s) mutable(s)")
+    print("supply-chain-policy : toutes les actions et images de base sont épinglées.")
 
 
 def prerequisites() -> None:
@@ -214,6 +267,7 @@ COMMANDS = {
     "lint-java": lint_java,
     "lint-node": lint_node,
     "lint": lint,
+    "supply-chain-policy": supply_chain_policy,
     "verify": verify,
     "compose-up": compose_up,
     "compose-down": compose_down,

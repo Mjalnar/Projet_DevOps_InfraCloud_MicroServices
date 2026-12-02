@@ -1,0 +1,27 @@
+name: supply-chain-policy
+
+# Même contrôle que `python scripts/course.py supply-chain-policy` en local :
+# actions distantes épinglées par SHA complet, images de base FROM épinglées par digest.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  policy:
+    name: Supply-chain policy
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Références immuables
+        run: python3 scripts/course.py supply-chain-policy
