@@ -1,0 +1,284 @@
+---
+title: "Compte rendu — TP 01"
+subtitle: "Une CI observable et bloquante"
+author: "Lucas Baury"
+date: 2026-12-02
+lang: fr
+toc: true
+toc-depth: 2
+number-sections: true
+format:
+  html:
+    code-copy: true
+---
+
+## Contexte
+
+Le lab d'origine (`charroux/rental`) porte sur deux services, l'un en Java/Gradle et l'autre en Python.
+Je l'ai appliqué à **notre propre projet**, une mini boutique en ligne composée de trois microservices :
+
+| Service | Langage | Outil de build | Rôle |
+|---|---|---|---|
+| `product-service` | Java 21 / Spring Boot | Maven | Catalogue et stock |
+| `order-service` | Java 21 / Spring Boot | Maven | Commandes, appel REST à `product-service`, événements RabbitMQ |
+| `notification-service` | Node.js 22 / Express | npm | Lit les événements et produit des notifications |
+
+Les outils du lab ont donc été remplacés par leurs équivalents :
+
+| Dans le lab | Dans notre projet |
+|---|---|
+| Gradle + Checkstyle | Maven (Maven Wrapper) + Checkstyle |
+| Pytest | `node:test` (intégré à Node.js) |
+| Ruff (`E`, `F`, `I` + formatage) | ESLint (erreurs, variables inutilisées) + Prettier (formatage) |
+| 2 workflows applicatifs | 3 workflows applicatifs (un par service) |
+
+**But du TP :** obtenir une CI qui dit clairement *ce qui casse*, *pourquoi*, et qui **empêche**
+de fusionner du code cassé.
+
+## Parcours Git
+
+Notre projet n'a pas les tags `checkpoint/...` du dépôt de l'enseignant. La branche de travail a donc
+été créée depuis `main` :
+
+| Rôle | Référence |
+|---|---|
+| Point de départ | `main` (commit `3f75820`, fondations du projet) |
+| Branche de travail | `tp/01-ci` |
+| Intégration | pull request #1, fusionnée dans `main` |
+
+Commits de la branche, un par étape :
+
+```text
+fix(product): reserve renvoie le stock a jour (vidage du contexte JPA)
+test: tests des trois services (MockMvc, MockRestServiceServer, node:test)
+quality: Checkstyle pour Java, ESLint et Prettier pour Node
+build: Maven Wrapper et scripts/course.py (verify, smoke)
+ci: workflows tests, qualite et image par service, plus detection de secrets
+docs: documentation de la CI
+test: casse volontairement une assertion pour observer la CI
+Revert "test: casse volontairement une assertion pour observer la CI"
+```
+
+## Partie 0 — Le script local et les workflows
+
+### Le script `scripts/course.py`
+
+Le script fonctionne sous Windows comme sous Linux. Il choisit `mvnw.cmd` ou `./mvnw` selon le système.
+Sur mon poste, seul Java 8 est installé : sans Java 21, le script lance automatiquement Maven
+**dans un conteneur Docker** (`maven:3.9-eclipse-temurin-21`). Docker suffit donc.
+
+| Commande | Ce qu'elle fait |
+|---|---|
+| `prerequisites` | Vérifie Python, Docker, Java 21 (ou Docker en repli), Node.js |
+| `test-java` / `test-node` / `test` | Lance les tests |
+| `lint-java` / `lint-node` / `lint` | Lance Checkstyle, ESLint et Prettier |
+| `verify` | Tests puis qualité ; s'arrête au premier échec avec le code `1` |
+| `compose-up` / `compose-down` | Démarre ou arrête toute la stack Docker Compose |
+| `smoke` | Vérifie les services démarrés et un scénario métier complet |
+
+Le test `smoke` contrôle les endpoints `/health`, le catalogue, puis crée une commande de deux claviers
+à 89,90 € et vérifie que le total vaut **179,80 €**. Il attend enfin que la notification arrive bien
+par RabbitMQ.
+
+### Analyse des jobs
+
+Les durées viennent d'une exécution réelle sur GitHub Actions.
+
+| Job | Risque couvert | Entrées | Sortie | Coût approx. |
+|---|---|---|---|---|
+| `Java tests` | Une régression fonctionnelle dans un service Java | Code + `pom.xml` | Rapports JUnit (artefact) | 25 à 40 s |
+| `Java quality` | Code mal écrit ou difficile à maintenir (imports inutiles, accolades manquantes…) | Code + `checkstyle.xml` | Rapport Checkstyle (artefact) | ~25 s |
+| `Java Docker image` | Un Dockerfile cassé, une image impossible à construire | Code testé + `Dockerfile` | Image Docker | 25 s à 2 min (cache) |
+| `Node tests` | Une régression dans `notification-service` | Code + `package-lock.json` | Rapport JUnit (artefact) | ~10 s |
+| `Node quality` | Erreurs de code, formatage, dépendance vulnérable | Code + config ESLint/Prettier | Rapport ESLint (artefact) | ~25 s |
+| `Node Docker image` | Image Node impossible à construire | Code testé + `Dockerfile` | Image Docker | ~25 s |
+| `Secret detection` | Un mot de passe ou un token poussé dans le dépôt | Tout l'historique Git | Rapport Gitleaks (artefact) | ~7 s |
+
+## Partie 1 — Observer un échec
+
+J'ai cassé volontairement une assertion dans `ProductControllerTest` (stock attendu `21` au lieu de `22`),
+puis poussé ce commit dans la pull request en brouillon.
+
+**1. Quel job échoue en premier ?**
+`product-service / Java tests`. Les autres jobs restent verts, et `product-service / Java Docker image`
+est **sauté** (*skipped*) : l'image n'est jamais construite à partir de code qui ne passe pas les tests.
+
+**2. Quelle ligne permet d'identifier la cause ?**
+
+```text
+[ERROR] ProductControllerTest.reserveDecrementsStock:60 JSON path "$.stock" expected:<21> but was:<22>
+```
+
+Elle donne le test, la ligne, la valeur attendue et la valeur obtenue.
+
+**3. Un rapport structuré reste-t-il disponible ?**
+Oui. L'artefact `product-service-junit` (fichiers XML de Surefire) est téléchargeable en bas de la page
+de l'exécution, **même si le job a échoué**, grâce à `if: always()`.
+
+**4. Combien de temps pour obtenir le retour ?**
+Le job `Java tests` a échoué au bout de **24 secondes**. Le retour complet sur la PR arrive en moins
+d'une minute, puisque les jobs tournent en parallèle.
+
+L'erreur a ensuite été annulée avec `git revert`. L'expérience reste visible dans l'historique sous forme
+de deux petits commits explicites.
+
+## Partie 2 — Portes qualité
+
+### Java : Checkstyle
+
+La configuration est partagée par les deux services : `config/checkstyle/checkstyle.xml`.
+
+| Règle demandée | Module Checkstyle |
+|---|---|
+| Imports inutilisés | `UnusedImports`, `RedundantImport` |
+| Accolades obligatoires | `NeedBraces` |
+| Instructions vides | `EmptyStatement`, `EmptyBlock` |
+| Longueur de ligne | `LineLength` (120 caractères) |
+
+S'y ajoutent `AvoidStarImport`, `LeftCurly`, `RightCurly`, `EqualsHashCode`, `MissingSwitchDefault`,
+`OneStatementPerLine` et `ModifierOrder`.
+
+Au premier lancement, Checkstyle a trouvé **25 violations** réelles, toutes corrigées **dans le code** :
+
+- des accesseurs écrits sur une seule ligne (`public Long getId() { return id; }`) ;
+- une ligne de 121 caractères ;
+- des imports `*` dans les tests.
+
+**Seule exception, et elle est justifiée :** les imports `*` sont autorisés pour les annotations
+Spring/JPA (`org.springframework.web.bind.annotation`, `jakarta.persistence`) et pour les méthodes
+statiques des tests MockMvc. C'est la façon habituelle de les écrire. L'exception est limitée à ces
+paquets précis et commentée dans le fichier, au lieu de désactiver la règle partout.
+
+### Node.js : ESLint + Prettier (équivalent de Ruff)
+
+- **ESLint** couvre l'équivalent des familles `E` et `F` de Ruff : erreurs, variables inutilisées,
+  variables non définies, `===` obligatoire, accolades obligatoires.
+- **Prettier** joue le rôle de `ruff format --check` : le formatage doit être respecté.
+- **`npm audit`** vérifie les dépendances de production.
+
+`npm audit` a trouvé des **vulnérabilités de niveau élevé** dans `express 4.21.1`, via `body-parser`
+et `path-to-regexp`. J'ai mis à jour vers `express 4.22.3` : plus aucune vulnérabilité.
+
+### Bonus : un vrai bug trouvé par les tests
+
+Les tests ajoutés pendant ce TP ont révélé un bug dans `product-service`. `POST /api/products/{id}/reserve`
+mettait bien le stock à jour en base, mais **renvoyait l'ancienne valeur**. La requête `UPDATE` JPQL ne
+vidait pas le cache JPA, et la relecture qui suivait renvoyait donc l'objet périmé.
+Correction : `@Modifying(clearAutomatically = true, flushAutomatically = true)`.
+
+## Partie 3 — Le graphe de la CI
+
+Chaque service a son workflow, avec trois jobs :
+
+```text
+tests ────┐
+          ├──> image Docker
+qualité ──┘
+```
+
+Les deux services Java partagent un **workflow réutilisable** (`_java-service.yml`) pour ne pas
+dupliquer le code.
+
+| Contrainte | Mise en place |
+|---|---|
+| Timeout explicite | `timeout-minutes` sur chaque job (5 à 20 min) |
+| Permissions minimales | `permissions: contents: read` au niveau du workflow |
+| Dépendance avant la construction | `needs: [tests, quality]` sur le job image |
+| Cache des dépendances | `setup-java` (cache Maven), `setup-node` (cache npm), cache Docker `type=gha` |
+| Annulation des exécutions obsolètes | `concurrency` + `cancel-in-progress` sur les PR (pas sur `main`) |
+| Aucune publication depuis une PR | Push de l'image seulement si `push` sur `refs/heads/main` |
+
+**Pourquoi ne pas mettre de filtre `paths` sur `pull_request` ?**
+Avec un filtre `paths`, le workflow d'un service ne se lance pas si la PR ne modifie pas ce service.
+Or ses contrôles sont **obligatoires** pour fusionner : GitHub les attend alors indéfiniment
+(« Expected — Waiting for status to be reported »), et la PR reste **bloquée**.
+Les contrôles requis doivent donc toujours se lancer sur toutes les PR.
+
+## Partie 4 — Produire des preuves
+
+| Artefact | Contenu | Conditions |
+|---|---|---|
+| `product-service-junit`, `order-service-junit` | Rapports JUnit Surefire (XML) | `if: always()`, 7 jours |
+| `product-service-checkstyle`, `order-service-checkstyle` | `checkstyle-result.xml` | `if: always()`, 7 jours |
+| `notification-service-junit` | Rapport JUnit de `node:test` | `if: always()`, 7 jours |
+| `notification-service-eslint` | Rapport ESLint au format JSON | `if: always()`, 7 jours |
+| `gitleaks-report` | Rapport Gitleaks au format SARIF | `if: always()`, 7 jours |
+
+Lors de l'échec volontaire de la partie 1, l'artefact `product-service-junit` était bien présent dans
+l'exécution en échec.
+
+## Partie 5 — Détecter les secrets
+
+Le workflow `secrets.yml` lance **Gitleaks** sur **tout l'historique Git** (`fetch-depth: 0`).
+Un secret effacé dans le dernier commit reste lisible dans les commits précédents : analyser seulement
+les fichiers actuels ne suffit pas.
+
+Une analyse locale du dépôt (`gitleaks dir`) ne trouve aucun secret. Les mots de passe de développement
+(`shop` / `guest`) ne sont pas détectés comme des secrets réels.
+
+> **Test avec la valeur factice de l'enseignant :** *à compléter* (branche jetable, résultat observé,
+> suppression de la branche).
+
+**Trois actions à ne pas confondre :**
+
+| Action | Ce que ça fait | Suffisant ? |
+|---|---|---|
+| **Supprimer la ligne fautive** | Le secret disparaît de la version actuelle | **Non** : il reste dans l'historique Git, dans les clones et les forks |
+| **Révoquer le secret** | On invalide le token ou le mot de passe chez le fournisseur, puis on en crée un nouveau | **Oui, c'est l'action prioritaire** : même si quelqu'un a copié le secret, il ne sert plus à rien |
+| **Réécrire l'historique** (`git filter-repo`) | Le secret est retiré de tous les commits, puis on force le push | Utile pour nettoyer, mais les copies déjà faites (clones, forks, caches) peuvent encore le contenir. Ne remplace **jamais** la révocation |
+
+L'ordre correct : **révoquer d'abord**, puis supprimer la ligne, puis réécrire l'historique si nécessaire.
+
+## Partie 6 — Reproduire en local
+
+```bash
+python scripts/course.py verify
+```
+
+Résultat sur mon poste :
+
+```text
+Tests run: 7, Failures: 0, Errors: 0, Skipped: 0      (product-service)
+Tests run: 8, Failures: 0, Errors: 0, Skipped: 0      (order-service)
+pass 9 / fail 0                                       (notification-service)
+You have 0 Checkstyle violations.                     (x2)
+All matched files use Prettier code style!
+verify : toutes les portes tests et qualité sont vertes.
+```
+
+La commande s'arrête au **premier** contrôle en échec et retourne le code `1`.
+Elle ne construit pas les images, ne lance pas Gitleaks et ne publie aucun rapport :
+ces tâches restent dans GitHub Actions.
+
+## Partie 7 — Protéger `main`
+
+Le lab prévoyait 7 contrôles obligatoires pour 2 services. Notre projet en a 3, ce qui donne
+**10 contrôles** :
+
+- `product-service / Java tests`, `product-service / Java quality`, `product-service / Java Docker image`
+- `order-service / Java tests`, `order-service / Java quality`, `order-service / Java Docker image`
+- `Node tests`, `Node quality`, `Node Docker image`
+- `Secret detection`
+
+> **Vérification :** *à compléter* (capture d'une PR rouge affichant « Merging is blocked »,
+> et d'une PR verte qui peut être fusionnée).
+
+## Problèmes rencontrés
+
+| Problème | Cause | Solution |
+|---|---|---|
+| Maven absent, seul Java 8 installé sur le poste | Environnement local | Maven Wrapper + repli automatique sur un conteneur Docker Maven |
+| Tests de commande qui échouaient au hasard | La base H2 en mémoire survivait d'un test à l'autre ; les ID étaient écrits en dur | Tests `@Transactional` (annulés à la fin) et ID lus dans la réponse |
+| Workflows absents de l'onglet *Actions* | Les workflows ne se lancent que sur une PR ou un push sur `main` | Ouverture de la pull request |
+| `./mvnw` doit être exécutable sur Linux | Windows ne garde pas le bit d'exécution | `git add --chmod=+x` sur les deux `mvnw` |
+
+## Bilan par critère
+
+| Critère | Points | Ce qui a été fait |
+|---|---:|---|
+| Tests et qualité séparés, reproductibles localement | 5 | Jobs séparés + `course.py verify` (avec repli Docker) |
+| Graphe de dépendances et publication sûre des images | 4 | `needs`, aucune publication depuis une PR |
+| Rapports exploitables en cas d'échec | 3 | 5 types d'artefacts, `if: always()`, 7 jours |
+| Détection de secrets correctement bornée | 3 | Gitleaks sur tout l'historique, workflow dédié |
+| Permissions, timeouts, cache et concurrence | 3 | Tous présents sur chaque workflow |
+| PR claire et commits pédagogiques | 2 | Un commit par étape, échec puis `revert` |
