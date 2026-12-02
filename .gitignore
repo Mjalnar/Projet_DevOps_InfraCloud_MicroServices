@@ -1,0 +1,8 @@
+target/
+node_modules/
+*.log
+.idea/
+.vscode/
+*.iml
+.DS_Store
+~$*.docx

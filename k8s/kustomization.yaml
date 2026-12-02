@@ -1,0 +1,18 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - 00-namespace.yaml
+  - 10-postgres.yaml
+  - 11-rabbitmq.yaml
+  - 20-product-service.yaml
+  - 21-order-service.yaml
+  - 22-notification-service.yaml
+
+# Une fois les images publiées sur Docker Hub, décommenter et remplacer <dockerhub-user> :
+# images:
+#   - name: product-service
+#     newName: <dockerhub-user>/product-service
+#   - name: order-service
+#     newName: <dockerhub-user>/order-service
+#   - name: notification-service
+#     newName: <dockerhub-user>/notification-service

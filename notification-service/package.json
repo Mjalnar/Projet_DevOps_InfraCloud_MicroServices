@@ -1,0 +1,13 @@
+{
+  "name": "notification-service",
+  "version": "0.0.1",
+  "description": "Consomme les événements de commande (RabbitMQ) et produit des notifications",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "amqplib": "0.10.4",
+    "express": "4.21.1"
+  }
+}
