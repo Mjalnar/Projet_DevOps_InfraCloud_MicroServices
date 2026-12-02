@@ -131,40 +131,62 @@ def verify() -> None:
 
 USES_RE = re.compile(r"^\s*-?\s*uses:\s*['\"]?([^\s'\"#]+)")
 FULL_SHA_RE = re.compile(r"@[0-9a-f]{40}$")
-FROM_RE = re.compile(r"^\s*FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+AS\s+(\S+))?", re.IGNORECASE)
 DIGEST_RE = re.compile(r"@sha256:[0-9a-f]{64}$")
+
+
+def check_action_ref(ref: str) -> str | None:
+    """Renvoie la raison de la violation pour une référence `uses:`, ou None si elle est immuable."""
+    if ref.startswith("./"):  # workflow ou action locale : versionnée avec le dépôt
+        return None
+    if ref.startswith("docker://"):
+        return None if DIGEST_RE.search(ref) else "image docker:// sans digest"
+    return None if FULL_SHA_RE.search(ref) else "action sans SHA complet"
+
+
+def workflow_violations(workflow: Path) -> list[str]:
+    violations = []
+    for number, line in enumerate(workflow.read_text(encoding="utf-8").splitlines(), start=1):
+        match = USES_RE.match(line)
+        reason = check_action_ref(match.group(1)) if match else None
+        if reason:
+            violations.append(f"{workflow.relative_to(ROOT).as_posix()}:{number}: {reason} : {match.group(1)}")
+    return violations
+
+
+def parse_from(line: str) -> tuple[str, str | None] | None:
+    """Découpe `FROM [--platform=...] image [AS alias]` sans expression régulière."""
+    tokens = line.split()
+    if not tokens or tokens[0].upper() != "FROM":
+        return None
+    args = [token for token in tokens[1:] if not token.startswith("--")]
+    if not args:
+        return None
+    alias = args[2] if len(args) >= 3 and args[1].upper() == "AS" else None
+    return args[0], alias
+
+
+def dockerfile_violations(dockerfile: Path) -> list[str]:
+    violations = []
+    stages: set[str] = set()  # un FROM qui réutilise une étape précédente n'est pas une image distante
+    for number, line in enumerate(dockerfile.read_text(encoding="utf-8").splitlines(), start=1):
+        parsed = parse_from(line)
+        if not parsed:
+            continue
+        image, alias = parsed
+        if image.lower() not in stages and image != "scratch" and not DIGEST_RE.search(image):
+            violations.append(f"{dockerfile.relative_to(ROOT).as_posix()}:{number}: FROM sans digest sha256 : {image}")
+        if alias:
+            stages.add(alias.lower())
+    return violations
 
 
 def policy_violations() -> list[str]:
     """Actions distantes sans SHA complet et images FROM sans digest SHA-256."""
     violations = []
-
     for workflow in sorted((ROOT / ".github" / "workflows").glob("*.y*ml")):
-        for number, line in enumerate(workflow.read_text(encoding="utf-8").splitlines(), start=1):
-            match = USES_RE.match(line)
-            if not match:
-                continue
-            ref = match.group(1)
-            if ref.startswith("./"):  # workflow ou action locale : versionnée avec le dépôt
-                continue
-            if ref.startswith("docker://"):
-                if not DIGEST_RE.search(ref):
-                    violations.append(f"{workflow.relative_to(ROOT).as_posix()}:{number}: image docker:// sans digest : {ref}")
-            elif not FULL_SHA_RE.search(ref):
-                violations.append(f"{workflow.relative_to(ROOT).as_posix()}:{number}: action sans SHA complet : {ref}")
-
+        violations += workflow_violations(workflow)
     for dockerfile in sorted(ROOT.glob("*/Dockerfile")):
-        stages: set[str] = set()
-        for number, line in enumerate(dockerfile.read_text(encoding="utf-8").splitlines(), start=1):
-            match = FROM_RE.match(line)
-            if not match:
-                continue
-            image, alias = match.group(1), match.group(2)
-            if image.lower() not in stages and image != "scratch" and not DIGEST_RE.search(image):
-                violations.append(f"{dockerfile.relative_to(ROOT).as_posix()}:{number}: FROM sans digest sha256 : {image}")
-            if alias:
-                stages.add(alias.lower())
-
+        violations += dockerfile_violations(dockerfile)
     return violations
 
 
