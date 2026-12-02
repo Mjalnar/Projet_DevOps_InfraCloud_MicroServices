@@ -1,0 +1,40 @@
+# Dependabot met à jour les SHA et digests épinglés via des pull requests ordinaires,
+# qui passent par toute la CI (tests, qualité, dependency review, politique supply chain).
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]
+
+  - package-ecosystem: docker
+    directories:
+      - /product-service
+      - /order-service
+      - /notification-service
+    schedule:
+      interval: weekly
+    groups:
+      base-images:
+        patterns: ["*"]
+
+  - package-ecosystem: maven
+    directories:
+      - /product-service
+      - /order-service
+    schedule:
+      interval: weekly
+    groups:
+      maven:
+        update-types: [minor, patch]
+
+  - package-ecosystem: npm
+    directory: /notification-service
+    schedule:
+      interval: weekly
+    groups:
+      npm:
+        update-types: [minor, patch]

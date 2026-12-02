@@ -1,0 +1,26 @@
+name: dependency-review
+
+# Examine le CHANGEMENT de dépendances introduit par la PR (manifestes pom.xml, package-lock.json,
+# actions...) avant la fusion. Trivy, lui, examine le CONTENU FINAL de l'image publiée (paquets
+# système de l'image de base + bibliothèques embarquées), après la construction.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dependency-review:
+    name: Dependency review
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: high
