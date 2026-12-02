@@ -1,0 +1,24 @@
+name: product-service
+
+# Pas de filtre `paths` sur pull_request : un contrôle requis qui ne se déclenche pas
+# resterait « en attente » et bloquerait la fusion de toute PR ne touchant pas ce service.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Sur une PR, une nouvelle exécution rend la précédente obsolète ; sur main, on laisse finir.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  product-service:
+    uses: ./.github/workflows/_java-service.yml
+    with:
+      service: product-service
+    secrets: inherit
