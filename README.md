@@ -68,12 +68,14 @@ Les services Spring exposent `/actuator/health` (+ `/liveness`, `/readiness` pou
 
 ## Intégration continue (GitHub Actions)
 
-Chaque service a son workflow, avec trois jobs. L'image n'est construite que si les tests **et** la qualité passent :
+Chaque service a son workflow. L'image n'est construite que si les tests **et** la qualité passent ;
+sur `main` seulement, elle est publiée dans GHCR puis passe par la chaîne de preuves :
 
 ```
-tests ────┐
-          ├──> image Docker   (build sur les PR, push Docker Hub uniquement sur main)
-qualité ──┘
+tests ────┐                                   ┌─ sign   : SBOM SPDX -> Cosign -> attestations provenance + SBOM
+          ├──> image Docker ──(main, digest)──┤
+qualité ──┘    (build sur PR, push GHCR       └─ verify : cosign verify -> gh attestation verify -> Trivy
+                sur main uniquement)
 ```
 
 | Workflow | Contrôles (checks) | Outils |
@@ -81,20 +83,36 @@ qualité ──┘
 | [product-service.yml](.github/workflows/product-service.yml) | `Java tests`, `Java quality`, `Java Docker image` | JUnit 5 / MockMvc, Checkstyle |
 | [order-service.yml](.github/workflows/order-service.yml) | `Java tests`, `Java quality`, `Java Docker image` | JUnit 5 / MockMvc / MockRestServiceServer, Checkstyle |
 | [notification-service.yml](.github/workflows/notification-service.yml) | `Node tests`, `Node quality`, `Node Docker image` | node:test, ESLint, Prettier, npm audit |
-| [secrets.yml](.github/workflows/secrets.yml) | `Secret detection` | Gitleaks (historique complet) |
+| [secrets.yml](.github/workflows/secrets.yml) | `Secret detection` | Gitleaks (historique complet, binaire vérifié par SHA-256) |
+| [dependency-review.yml](.github/workflows/dependency-review.yml) | `Dependency review` (PR uniquement) | dependency-review-action, seuil `high` |
+| [supply-chain-policy.yml](.github/workflows/supply-chain-policy.yml) | `Supply-chain policy` | `scripts/course.py supply-chain-policy` |
+| [_supply-chain.yml](.github/workflows/_supply-chain.yml) | `Sign and attest`, `Verify and scan` (main uniquement) | Syft, Cosign, actions/attest, gh, Trivy |
 
-Les deux services Java partagent le workflow réutilisable [_java-service.yml](.github/workflows/_java-service.yml) et la configuration [config/checkstyle/checkstyle.xml](config/checkstyle/checkstyle.xml).
+Les services Java partagent [_java-service.yml](.github/workflows/_java-service.yml) et [config/checkstyle/checkstyle.xml](config/checkstyle/checkstyle.xml).
 
-- Permissions minimales (`contents: read`), timeout sur chaque job, cache Maven / npm / Docker (gha).
-- `concurrency` : une nouvelle exécution sur une PR annule la précédente devenue obsolète.
+- Permissions minimales : `contents: read` par défaut, élevées job par job (`packages`, `id-token`, `attestations`) seulement là où c'est nécessaire.
+- Timeout sur chaque job, cache Maven / npm / Docker (gha), `concurrency` qui annule une exécution de PR obsolète.
 - Pas de filtre `paths` sur `pull_request` : un contrôle **requis** qui ne se déclenche pas reste « en attente » et bloque la fusion.
-- Rapports JUnit, Checkstyle, ESLint et Gitleaks téléversés en artefacts (`if: always()`, rétention 7 jours), même en cas d'échec.
-- Publication Docker Hub : secrets de dépôt `DOCKERHUB_USERNAME` et `DOCKERHUB_TOKEN` (token d'accès Docker Hub, jamais le mot de passe).
+- Rapports (JUnit, Checkstyle, ESLint, Gitleaks, SBOM, Trivy) téléversés en artefacts, rétention 7 jours.
+
+### Chaîne logicielle (supply chain)
+
+- **Références immuables** : chaque `uses:` est épinglé par SHA complet (version en commentaire), chaque `FROM` par digest `sha256`. [Dependabot](.github/dependabot.yml) propose les mises à jour par pull request.
+- **Image** : publiée sur `ghcr.io/<owner>/<service>` ; toute la suite utilise `image@digest` issu de la sortie Buildx, jamais un tag.
+- **SBOM** : SPDX JSON par image (Syft), en artefact `<service>-sbom` et en attestation.
+- **Signature** : Cosign *keyless* (identité OIDC du workflow `_supply-chain.yml` sur `refs/heads/main`), aucune clé ni secret.
+- **Vérification** avant scan :
+
+```bash
+cosign verify   --certificate-identity "https://github.com/<owner>/<repo>/.github/workflows/_supply-chain.yml@refs/heads/main"   --certificate-oidc-issuer https://token.actions.githubusercontent.com   ghcr.io/<owner>/product-service@sha256:<digest>
+gh attestation verify oci://ghcr.io/<owner>/product-service@sha256:<digest> --repo <owner>/<repo>
+```
 
 ### Reproduire la CI en local
 
 ```powershell
-python scripts/course.py verify       # tests + qualité de tous les services (s'arrête au premier échec, code 1)
+python scripts/course.py verify       # politique supply chain + tests + qualité (s'arrête au premier échec, code 1)
+python scripts/course.py supply-chain-policy
 python scripts/course.py prerequisites
 python scripts/course.py test         # ou test-java / test-node
 python scripts/course.py lint         # ou lint-java / lint-node
@@ -105,22 +123,17 @@ python scripts/course.py compose-down
 
 Sans Java 21 en local, les commandes Java s'exécutent automatiquement dans un conteneur Maven : seul Docker est requis.
 
-## Docker Hub
+## Images publiées (GHCR)
 
-```powershell
-docker login
-docker tag product-service:0.0.1 <dockerhub-user>/product-service:0.0.1
-docker push <dockerhub-user>/product-service:0.0.1
-# idem pour order-service et notification-service
-```
-
-Puis décommenter la section `images:` de [k8s/kustomization.yaml](k8s/kustomization.yaml).
+Les images signées sont publiées par la CI sur `ghcr.io/<owner>/<service>` (paquets liés au dépôt).
+Pour les utiliser dans Kubernetes, décommenter la section `images:` de [k8s/kustomization.yaml](k8s/kustomization.yaml)
+et y reporter le **digest** vérifié plutôt qu'un tag.
 
 ## Kubernetes (minikube)
 
 ```powershell
 minikube start
-# Rendre les images locales disponibles dans minikube (si non publiées sur Docker Hub)
+# Rendre les images locales disponibles dans minikube (si non tirées depuis GHCR)
 minikube image load product-service:0.0.1
 minikube image load order-service:0.0.1
 minikube image load notification-service:0.0.1
@@ -138,6 +151,7 @@ minikube service order-service -n shop --url
 - [x] Troisième service piloté par événements (RabbitMQ)
 - [x] Base de données (H2 in-memory en dev, PostgreSQL en Docker/K8s)
 - [x] CI GitHub Actions : tests, qualité, image, détection de secrets (TP 01)
+- [x] Chaîne logicielle : références épinglées, Dependabot, SBOM, Cosign, attestations, Trivy (TP 02)
 - [ ] Gateway (Ingress ou Istio)
 - [ ] Service mesh Istio + mTLS
 - [ ] RBAC Kubernetes, sécurité des images

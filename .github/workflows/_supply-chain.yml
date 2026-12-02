@@ -1,0 +1,160 @@
+# Workflow réutilisable : preuves de la chaîne logicielle d'une image publiée.
+#
+#   sign   : SBOM SPDX (Syft) -> signature Cosign sans clé -> attestations provenance + SBOM
+#   verify : cosign verify -> gh attestation verify -> Trivy        (vérifier AVANT de scanner)
+#
+# Tout est fait sur image@digest (issu de la sortie Buildx), jamais sur un tag mutable.
+# Aucune clé privée ni aucun secret de signature : l'identité est le jeton OIDC de ce workflow.
+name: Supply chain (réutilisable)
+
+on:
+  workflow_call:
+    inputs:
+      service:
+        required: true
+        type: string
+      image:
+        description: ghcr.io/<owner>/<service>
+        required: true
+        type: string
+      digest:
+        description: sha256:...
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  IMAGE_REF: ${{ inputs.image }}@${{ inputs.digest }}
+
+jobs:
+  sign:
+    name: Sign and attest
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write # pousser la signature et les attestations à côté de l'image
+      id-token: write # jeton OIDC pour Cosign (Fulcio) et actions/attest
+      attestations: write # enregistrer les attestations dans GitHub
+    steps:
+      - name: Connexion GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: SBOM SPDX (Syft)
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ env.IMAGE_REF }}
+          format: spdx-json
+          output-file: ${{ inputs.service }}.spdx.json
+          upload-artifact: false
+
+      - name: Artefact SBOM
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.service }}-sbom
+          path: ${{ inputs.service }}.spdx.json
+          retention-days: 7
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Signature Cosign sans clé
+        run: cosign sign --yes "$IMAGE_REF"
+
+      - name: Attestation de provenance (SLSA)
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ inputs.image }}
+          subject-digest: ${{ inputs.digest }}
+          push-to-registry: true
+
+      - name: Attestation SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ inputs.image }}
+          subject-digest: ${{ inputs.digest }}
+          sbom-path: ${{ inputs.service }}.spdx.json
+          push-to-registry: true
+
+  verify:
+    name: Verify and scan
+    needs: sign
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
+      attestations: read
+    env:
+      # Identité attendue du certificat : ce workflow réutilisable, exécuté depuis main
+      SIGNER_IDENTITY: https://github.com/${{ github.repository }}/.github/workflows/_supply-chain.yml@refs/heads/main
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Connexion GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Vérifier la signature Cosign
+        run: |
+          cosign verify \
+            --certificate-identity "$SIGNER_IDENTITY" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "$IMAGE_REF" | tee cosign-verify.json
+          {
+            echo "### Signature vérifiée"
+            echo "- Image : \`$IMAGE_REF\`"
+            echo "- Identité du certificat : \`$SIGNER_IDENTITY\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Vérifier les attestations (provenance + SBOM)
+        run: |
+          gh attestation verify "oci://$IMAGE_REF" --repo "${{ github.repository }}" \
+            --signer-workflow "${{ github.repository }}/.github/workflows/_supply-chain.yml"
+          gh attestation verify "oci://$IMAGE_REF" --repo "${{ github.repository }}" \
+            --predicate-type https://spdx.dev/Document/v2.3
+
+      - name: Scan Trivy (même digest)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE_REF }}
+          format: sarif
+          output: trivy-${{ inputs.service }}.sarif
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          # Rapport uniquement : la porte bloquante est la vérification des preuves ci-dessus.
+          exit-code: '0'
+
+      - name: Résumé Trivy lisible
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE_REF }}
+          format: table
+          output: trivy-${{ inputs.service }}.txt
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '0'
+          skip-setup-trivy: true
+
+      - name: Publier le résumé
+        run: |
+          { echo "### Trivy — \`$IMAGE_REF\`"; echo '```'; cat "trivy-${{ inputs.service }}.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Rapport Trivy
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.service }}-trivy
+          path: |
+            trivy-${{ inputs.service }}.sarif
+            trivy-${{ inputs.service }}.txt
+            cosign-verify.json
+          retention-days: 7
