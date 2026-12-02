@@ -66,6 +66,45 @@ curl http://localhost:8083/api/notifications
 
 Les services Spring exposent `/actuator/health` (+ `/liveness`, `/readiness` pour Kubernetes).
 
+## Intégration continue (GitHub Actions)
+
+Chaque service a son workflow, avec trois jobs. L'image n'est construite que si les tests **et** la qualité passent :
+
+```
+tests ────┐
+          ├──> image Docker   (build sur les PR, push Docker Hub uniquement sur main)
+qualité ──┘
+```
+
+| Workflow | Contrôles (checks) | Outils |
+|---|---|---|
+| [product-service.yml](.github/workflows/product-service.yml) | `Java tests`, `Java quality`, `Java Docker image` | JUnit 5 / MockMvc, Checkstyle |
+| [order-service.yml](.github/workflows/order-service.yml) | `Java tests`, `Java quality`, `Java Docker image` | JUnit 5 / MockMvc / MockRestServiceServer, Checkstyle |
+| [notification-service.yml](.github/workflows/notification-service.yml) | `Node tests`, `Node quality`, `Node Docker image` | node:test, ESLint, Prettier, npm audit |
+| [secrets.yml](.github/workflows/secrets.yml) | `Secret detection` | Gitleaks (historique complet) |
+
+Les deux services Java partagent le workflow réutilisable [_java-service.yml](.github/workflows/_java-service.yml) et la configuration [config/checkstyle/checkstyle.xml](config/checkstyle/checkstyle.xml).
+
+- Permissions minimales (`contents: read`), timeout sur chaque job, cache Maven / npm / Docker (gha).
+- `concurrency` : une nouvelle exécution sur une PR annule la précédente devenue obsolète.
+- Pas de filtre `paths` sur `pull_request` : un contrôle **requis** qui ne se déclenche pas reste « en attente » et bloque la fusion.
+- Rapports JUnit, Checkstyle, ESLint et Gitleaks téléversés en artefacts (`if: always()`, rétention 7 jours), même en cas d'échec.
+- Publication Docker Hub : secrets de dépôt `DOCKERHUB_USERNAME` et `DOCKERHUB_TOKEN` (token d'accès Docker Hub, jamais le mot de passe).
+
+### Reproduire la CI en local
+
+```powershell
+python scripts/course.py verify       # tests + qualité de tous les services (s'arrête au premier échec, code 1)
+python scripts/course.py prerequisites
+python scripts/course.py test         # ou test-java / test-node
+python scripts/course.py lint         # ou lint-java / lint-node
+python scripts/course.py compose-up
+python scripts/course.py smoke        # scénario de bout en bout sur la stack démarrée
+python scripts/course.py compose-down
+```
+
+Sans Java 21 en local, les commandes Java s'exécutent automatiquement dans un conteneur Maven : seul Docker est requis.
+
 ## Docker Hub
 
 ```powershell
@@ -98,6 +137,7 @@ minikube service order-service -n shop --url
 - [x] Deux services qui communiquent en REST (order → product)
 - [x] Troisième service piloté par événements (RabbitMQ)
 - [x] Base de données (H2 in-memory en dev, PostgreSQL en Docker/K8s)
+- [x] CI GitHub Actions : tests, qualité, image, détection de secrets (TP 01)
 - [ ] Gateway (Ingress ou Istio)
 - [ ] Service mesh Istio + mTLS
 - [ ] RBAC Kubernetes, sécurité des images
