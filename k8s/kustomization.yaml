@@ -8,11 +8,15 @@ resources:
   - 21-order-service.yaml
   - 22-notification-service.yaml
 
-# Une fois les images publiées sur Docker Hub, décommenter et remplacer <dockerhub-user> :
+# Pour déployer les images signées publiées par la CI, décommenter et reporter le digest vérifié
+# (sortie du job "Java/Node Docker image" ou de `cosign verify`) :
 # images:
 #   - name: product-service
-#     newName: <dockerhub-user>/product-service
+#     newName: ghcr.io/<owner>/product-service
+#     digest: sha256:<digest>
 #   - name: order-service
-#     newName: <dockerhub-user>/order-service
+#     newName: ghcr.io/<owner>/order-service
+#     digest: sha256:<digest>
 #   - name: notification-service
-#     newName: <dockerhub-user>/notification-service
+#     newName: ghcr.io/<owner>/notification-service
+#     digest: sha256:<digest>

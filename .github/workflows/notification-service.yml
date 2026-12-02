@@ -1,10 +1,11 @@
 name: notification-service
 
 #   tests ────┐
-#             ├──> image Docker
+#             ├──> image Docker ──> (sur main) _supply-chain.yml
 #   qualité ──┘
 #
 # Pas de filtre `paths` sur pull_request (voir product-service.yml).
+# Toutes les actions sont épinglées par SHA complet (version lisible en commentaire).
 on:
   pull_request:
   push:
@@ -28,9 +29,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           cache: npm
@@ -43,7 +44,7 @@ jobs:
 
       - name: Rapport JUnit
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: notification-service-junit
           path: notification-service/reports/
@@ -55,9 +56,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           cache: npm
@@ -79,7 +80,7 @@ jobs:
 
       - name: Rapport ESLint
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: notification-service-eslint
           path: notification-service/reports/
@@ -91,28 +92,58 @@ jobs:
     needs: [tests, quality]
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write # push GHCR, utilisé uniquement sur main
     env:
-      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
       PUBLISH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    outputs:
+      image: ${{ steps.name.outputs.image }}
+      digest: ${{ env.PUBLISH == 'true' && steps.build.outputs.digest || '' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: docker/setup-buildx-action@v3
+      - name: Nom de l'image (GHCR impose des minuscules)
+        id: name
+        run: echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/notification-service" >> "$GITHUB_OUTPUT"
 
-      - name: Connexion Docker Hub
-        if: env.PUBLISH == 'true' && env.DOCKERHUB_USERNAME != ''
-        uses: docker/login-action@v3
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Connexion GHCR
+        if: env.PUBLISH == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build (et push sur main)
-        uses: docker/build-push-action@v6
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: notification-service
-          push: ${{ env.PUBLISH == 'true' && env.DOCKERHUB_USERNAME != '' }}
-          tags: |
-            ${{ env.DOCKERHUB_USERNAME || 'local' }}/notification-service:${{ github.sha }}
-            ${{ env.DOCKERHUB_USERNAME || 'local' }}/notification-service:latest
+          push: ${{ env.PUBLISH == 'true' }}
+          tags: ${{ steps.name.outputs.image }}:${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
           cache-from: type=gha,scope=notification-service
           cache-to: type=gha,mode=max,scope=notification-service
+
+      - name: Digest produit par Buildx
+        if: env.PUBLISH == 'true'
+        run: echo "${{ steps.name.outputs.image }}@${{ steps.build.outputs.digest }}" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  supply-chain:
+    needs: image
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.image.outputs.digest != ''
+    uses: ./.github/workflows/_supply-chain.yml
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    with:
+      service: notification-service
+      image: ${{ needs.image.outputs.image }}
+      digest: ${{ needs.image.outputs.digest }}
