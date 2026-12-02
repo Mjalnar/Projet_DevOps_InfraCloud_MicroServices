@@ -6,3 +6,6 @@ node_modules/
 *.iml
 .DS_Store
 ~$*.docx
+reports/
+# Sujet du projet : non versionné
+Projet 2026.docx

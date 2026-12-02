@@ -1,0 +1,45 @@
+<?xml version="1.0"?>
+<!DOCTYPE module PUBLIC
+        "-//Checkstyle//DTD Checkstyle Configuration 1.3//EN"
+        "https://checkstyle.org/dtds/configuration_1_3.dtd">
+
+<!--
+  Configuration minimale partagée par les services Java (porte "qualité" de la CI).
+  Toute exception locale doit être justifiée par un commentaire @SuppressWarnings("checkstyle:...").
+-->
+<module name="Checker">
+    <property name="charset" value="UTF-8"/>
+    <property name="severity" value="error"/>
+
+    <module name="LineLength">
+        <property name="max" value="120"/>
+        <property name="ignorePattern" value="^(package|import) .*$"/>
+    </module>
+    <module name="NewlineAtEndOfFile"/>
+    <module name="FileTabCharacter"/>
+
+    <module name="TreeWalker">
+        <!-- Imports -->
+        <module name="UnusedImports"/>
+        <module name="RedundantImport"/>
+        <module name="AvoidStarImport">
+            <!-- Exceptions justifiées : annotations Spring/JPA et DSL de test MockMvc importés en bloc -->
+            <property name="excludes"
+                      value="org.springframework.web.bind.annotation,jakarta.persistence,org.springframework.test.web.servlet.request.MockMvcRequestBuilders,org.springframework.test.web.servlet.result.MockMvcResultMatchers"/>
+        </module>
+
+        <!-- Blocs et instructions -->
+        <module name="NeedBraces"/>
+        <module name="EmptyStatement"/>
+        <module name="EmptyBlock"/>
+        <module name="LeftCurly"/>
+        <module name="RightCurly"/>
+
+        <!-- Hygiène -->
+        <module name="EqualsHashCode"/>
+        <module name="MissingSwitchDefault"/>
+        <module name="OneStatementPerLine"/>
+        <module name="UpperEll"/>
+        <module name="ModifierOrder"/>
+    </module>
+</module>
