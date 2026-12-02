@@ -1,0 +1,299 @@
+---
+title: "Compte rendu — TP 02"
+subtitle: "Produire et vérifier les preuves d'une image"
+author: "Lucas Baury"
+date: 2026-12-02
+lang: fr
+toc: true
+toc-depth: 2
+number-sections: true
+format:
+  html:
+    code-copy: true
+---
+
+## Contexte
+
+Après le TP 01, la CI testait le code et construisait les images. Il restait deux questions
+sans réponse :
+
+- **Qu'y a-t-il exactement dans l'image** qu'on va déployer ?
+- **Qui l'a fabriquée**, et à partir de quel code ?
+
+Un tag comme `latest` ou `v4` ne répond à aucune des deux. Il peut pointer vers un autre contenu
+demain sans que personne ne s'en aperçoive.
+
+Ce TP ajoute des **preuves** : des références qui ne bougent plus, la liste du contenu de chaque image
+(SBOM), une signature et des attestations. Toutes ces preuves sont **vérifiées automatiquement**.
+
+### Adaptations à notre projet
+
+| Dans le lab | Dans notre projet |
+|---|---|
+| 2 images (Java, Python) | 3 images : `product-service`, `order-service` (Java), `notification-service` (Node.js) |
+| Images publiées sur GHCR | **GHCR** aussi. Au TP 01, la CI visait Docker Hub ; on est passé à GHCR, qui fonctionne avec le `GITHUB_TOKEN` (aucun secret à créer) et rattache les attestations au dépôt |
+| SBOM Java + Python | Un SBOM par service, donc 3 fichiers |
+
+## Parcours Git
+
+| Rôle | Référence |
+|---|---|
+| Point de départ | `main` après la fusion du TP 01 (`a27b71d`) |
+| Branche de travail | `tp/02-supply-chain` |
+| Intégration | pull request fusionnée dans `main` (commit `793e1bd`) |
+
+```text
+build: images de base epinglees par digest sha256
+ci: politique locale supply-chain-policy (SHA complets, digests)
+ci: Dependabot et dependency review (seuil high)
+docs: chaine logicielle et images GHCR          <- contient aussi les workflows (voir § Problèmes)
+fix(sonar): curl force en HTTPS, politique supply chain simplifiee
+ci: telechargement du Maven Wrapper avec 3 tentatives
+```
+
+## Partie 0 — Inventaire des références
+
+Une référence est **mutable** si elle peut désigner autre chose demain (un tag).
+Elle est **immuable** si elle désigne un contenu unique et figé (un SHA de commit, un digest d'image).
+
+| Où | Avant | Type | Après | Type |
+|---|---|---|---|---|
+| Workflows (`uses:`) | `actions/checkout@v4`, `docker/build-push-action@v6`… | mutable | `actions/checkout@3d3c42e…` (SHA de 40 caractères) + `# v7.0.1` | immuable |
+| Dockerfiles (`FROM`) | `node:22-alpine`, `eclipse-temurin:21-jre-alpine`, `maven:3.9-eclipse-temurin-21` | mutable | même tag + `@sha256:…` | immuable |
+| Binaire Gitleaks | téléchargé par numéro de version | mutable | même URL + vérification de l'empreinte SHA-256 | immuable |
+| Images produites | tag `latest` | mutable | `ghcr.io/mjalnar/<service>@sha256:…` (digest donné par Buildx) | immuable |
+
+Le tag et la version restent écrits à côté, **pour l'humain** uniquement.
+
+## Partie 1 — Modéliser les risques
+
+| Élément | Scénario de substitution | Impact | Preuve ou contrôle qui réduit le risque |
+|---|---|---|---|
+| **Action GitHub** | Le tag `v7` de l'action est déplacé vers un autre commit, contenant du code malveillant | Ce code tourne dans notre CI, avec accès au token et aux secrets : il peut modifier les images ou voler des accès | SHA complet dans chaque `uses:`, contrôle `supply-chain-policy`, mises à jour Dependabot relues en PR |
+| **Image de base** | L'image derrière `node:22-alpine` est remplacée sur le registre | Notre image embarque un système que personne n'a relu | Digest `sha256` dans chaque `FROM` : si le contenu change, le digest ne correspond plus et le build échoue |
+| **Image produite** | Le tag `latest` est déplacé **après** le scan de sécurité | On déploie une image différente de celle qui a été scannée et validée | Toute la chaîne utilise le même `image@digest` ; la signature Cosign et les attestations sont liées à ce digest et vérifiées avant le scan |
+
+## Partie 2 — Épingler les références
+
+- **15 lignes `uses:`** utilisent un SHA de commit complet, avec la version lisible en commentaire :
+
+```yaml
+- uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+```
+
+- **5 lignes `FROM`** ont un digest et gardent leur tag :
+
+```dockerfile
+FROM eclipse-temurin:21-jre-alpine@sha256:5d7689f47d670aca766b9503a70bccc2d73b4eb9221ae8f714ae958313c4ce70
+```
+
+- Les SHA ont été obtenus avec `git ls-remote --tags`, et les digests avec `docker buildx imagetools inspect`.
+  On prend le digest de l'**index multi-architecture**, pas celui d'une seule plateforme.
+
+### Dependabot
+
+Le fichier `.github/dependabot.yml` surveille chaque semaine :
+
+| Écosystème | Dossiers |
+|---|---|
+| `github-actions` | `/` |
+| `docker` | les 3 services |
+| `maven` (bonus) | `product-service`, `order-service` |
+| `npm` (bonus) | `notification-service` |
+
+Les mises à jour arrivent sous forme de **pull requests ordinaires**, regroupées par écosystème.
+Elles passent par toute la CI avant d'être acceptées : on garde des références figées **sans** rester
+bloqué sur de vieilles versions. Dependabot s'est exécuté sur `main` juste après la fusion.
+
+## Partie 3 — Contrôler la politique en local
+
+```bash
+python scripts/course.py supply-chain-policy
+```
+
+La commande lit tous les workflows et tous les Dockerfiles, puis échoue (code `1`) si elle trouve :
+
+- une action distante sans SHA complet de 40 caractères ;
+- un `FROM` sans digest `sha256`.
+
+Elle ignore les workflows locaux (`./.github/...`) et un `FROM` qui réutilise une étape précédente
+du même Dockerfile (par exemple `FROM build`).
+
+**Test réalisé :** `actions/checkout@v7` et un `FROM` sans digest ont été remis temporairement.
+
+```text
+ÉCHEC : 2 référence(s) mutable(s)
+  [KO] .github/workflows/secrets.yml:29: action sans SHA complet : actions/checkout@v7
+  [KO] product-service/Dockerfile:10: FROM sans digest sha256 : eclipse-temurin:21-jre-alpine
+```
+
+Après restauration :
+
+```text
+supply-chain-policy : toutes les actions et images de base sont épinglées.
+```
+
+Ce contrôle est aussi lancé par `verify` et par le workflow `Supply-chain policy` sur chaque PR.
+
+## Partie 4 — Revoir les dépendances d'une PR
+
+Dans les paramètres du dépôt, le **graphe de dépendances** et les **alertes Dependabot** ont été activés.
+Le workflow `Dependency review` tourne **uniquement sur les pull requests**, avec
+`fail-on-severity: high`.
+
+**Pourquoi Dependency review ET Trivy ?**
+
+- **Dependency review** regarde **ce que la PR change** dans les dépendances : `pom.xml`,
+  `package-lock.json`, actions GitHub. Il intervient **avant la fusion** et empêche d'*introduire*
+  une dépendance dangereuse.
+- **Trivy** regarde **le contenu final de l'image** une fois construite : les paquets du système
+  Alpine et les bibliothèques réellement embarquées. Il voit aussi les failles qui viennent de l'image
+  de base, ou qui ont été découvertes après coup, alors que la PR n'a rien changé.
+
+L'un surveille **la porte d'entrée**, l'autre **le produit fini** : ils sont complémentaires.
+
+## Partie 5 — Produire un SBOM
+
+Un **SBOM** (*Software Bill of Materials*) est la liste complète des composants d'une image.
+
+| Contrainte du lab | Mise en place |
+|---|---|
+| Syft via `anchore/sbom-action` | Oui, sur `image@digest` |
+| Format `spdx-json` | Oui |
+| Un fichier distinct par image | `product-service.spdx.json`, `order-service.spdx.json`, `notification-service.spdx.json` |
+| Artefact conservé 7 jours | `<service>-sbom`, `retention-days: 7` |
+| Digest issu de la sortie Buildx | `steps.build.outputs.digest` de `docker/build-push-action` |
+
+**Lecture des SBOM produits sur `main` :**
+
+| Image | Composants | Paquet système | Bibliothèque applicative |
+|---|---:|---|---|
+| `product-service` | 144 | `busybox 1.37.0-r31`, `libssl3 3.5.9-r1`, `musl 1.2.6-r3` | `spring-webmvc 6.1.14`, `hibernate-core 6.5.3.Final`, `jackson-databind 2.17.2` |
+| `order-service` | 149 | `busybox 1.37.0-r31`, `libssl3 3.5.9-r1` | `spring-webmvc 6.1.14`, `hibernate-core 6.5.3.Final` |
+| `notification-service` | 314 | `busybox 1.37.0-r31`, `libssl3 3.5.9-r0` | `express 4.22.3`, `amqplib 0.10.4` |
+
+L'image Node.js contient deux fois plus de composants : chaque paquet de `node_modules`,
+y compris les dépendances indirectes, est listé séparément. Côté Java, les bibliothèques sont
+regroupées dans un seul `.jar`.
+
+## Partie 6 — Signer et attester
+
+Le job `Sign and attest` ne tourne **qu'après publication sur `main`**. Ses permissions :
+
+| Permission | Pourquoi |
+|---|---|
+| `contents: read` | Lire le dépôt |
+| `packages: write` | Enregistrer la signature et les attestations à côté de l'image dans GHCR |
+| `id-token: write` | Obtenir l'identité OIDC du workflow, qui sert à signer |
+| `attestations: write` | Enregistrer les attestations dans GitHub |
+
+Les étapes :
+
+1. **Installation de Cosign** (`sigstore/cosign-installer`).
+2. **Signature sans clé** : `cosign sign --yes ghcr.io/mjalnar/<service>@sha256:…`.
+   Aucune clé privée n'est stockée, aucun secret n'est ajouté. Cosign obtient un certificat
+   temporaire de Sigstore, qui atteste que **ce workflow, sur ce dépôt, depuis `main`** a signé.
+3. **Attestation de provenance** (`actions/attest`, mode par défaut) : elle dit *quel dépôt*,
+   *quel commit* et *quel workflow* ont produit l'image.
+4. **Attestation SBOM** (`actions/attest` avec `sbom-path`) : elle lie officiellement le SBOM
+   à ce digest précis.
+
+## Partie 7 — Vérifier avant de scanner
+
+Le job `Verify and scan` contrôle les preuves **avant** de faire confiance à l'image :
+
+```bash
+cosign verify \
+  --certificate-identity "https://github.com/Mjalnar/Projet_DevOps_InfraCloud_MicroServices/.github/workflows/_supply-chain.yml@refs/heads/main" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  "ghcr.io/mjalnar/product-service@sha256:26c382ef…"
+
+gh attestation verify "oci://ghcr.io/mjalnar/product-service@sha256:26c382ef…" \
+  --repo Mjalnar/Projet_DevOps_InfraCloud_MicroServices \
+  --signer-workflow Mjalnar/Projet_DevOps_InfraCloud_MicroServices/.github/workflows/_supply-chain.yml
+
+gh attestation verify "oci://ghcr.io/mjalnar/product-service@sha256:26c382ef…" \
+  --repo Mjalnar/Projet_DevOps_InfraCloud_MicroServices \
+  --predicate-type https://spdx.dev/Document/v2.3
+```
+
+**Ensuite seulement**, Trivy scanne le **même digest**. Le tag `latest` n'est utilisé nulle part.
+
+**Choix assumé :** Trivy produit un rapport (`HIGH`, `CRITICAL`, failles corrigeables seulement)
+**sans bloquer**. La vraie porte bloquante est la vérification des preuves. Sans cela, une faille
+encore non corrigée dans l'image de base Alpine bloquerait toute livraison, alors qu'on ne peut rien
+y faire.
+
+## Partie 8 — Lire les preuves
+
+Les valeurs ci-dessous viennent de l'exécution sur `main` du commit `793e1bd`. Toutes les étapes
+`Sign and attest` et `Verify and scan` ont réussi pour les 3 services.
+
+### Digests vérifiés
+
+| Image | Digest |
+|---|---|
+| `ghcr.io/mjalnar/product-service` | `sha256:26c382ef762b3ae55ce5a72d89d3190b2d8d13dd4f1a76e2f86db20df3c7880e` |
+| `ghcr.io/mjalnar/order-service` | `sha256:b99bb92897757ca582ff0042d69832023731d961936fa0e71348eaeb0b0ab3a0` |
+| `ghcr.io/mjalnar/notification-service` | `sha256:c4b62dd22ca825f331d5cff3345272463276cc33c9dda9efe9ebdf0cdc8010ba` |
+
+### Identité du certificat Cosign
+
+```text
+https://github.com/Mjalnar/Projet_DevOps_InfraCloud_MicroServices/.github/workflows/_supply-chain.yml@refs/heads/main
+Émetteur OIDC : https://token.actions.githubusercontent.com
+```
+
+Concrètement : l'image a été signée par **notre** workflow `_supply-chain.yml`, exécuté depuis la branche
+**`main`** de **notre** dépôt. Une signature faite depuis une autre branche, un fork ou un autre
+workflow aurait une identité différente, et `cosign verify` la refuserait.
+
+### Contenu de la provenance (SLSA v1) — `product-service`
+
+| Champ | Valeur |
+|---|---|
+| Type de prédicat | `https://slsa.dev/provenance/v1` |
+| Dépôt | `https://github.com/Mjalnar/Projet_DevOps_InfraCloud_MicroServices` |
+| Commit | `793e1bd33f4b350260322f032370400e004cca40` |
+| Branche | `refs/heads/main` |
+| Workflow déclencheur | `.github/workflows/product-service.yml` |
+| Builder | `…/.github/workflows/_supply-chain.yml@refs/heads/main` |
+| Exécution | `actions/runs/46869133483` |
+
+On peut donc remonter **de l'image au commit exact** qui l'a produite.
+
+### Deux composants trouvés dans le SBOM
+
+- **Paquet système :** `libssl3 3.5.9-r1`, la bibliothèque TLS d'Alpine.
+- **Bibliothèque applicative :** `spring-webmvc 6.1.14`, le framework web de Spring.
+
+### Rapport Trivy
+
+- Job `Verify and scan` de `product-service` :
+  <https://github.com/Mjalnar/Projet_DevOps_InfraCloud_MicroServices/actions/runs/46869133483/job/143420303800>
+- Artefact `product-service-trivy` (SARIF + tableau lisible + sortie de `cosign verify`),
+  téléchargeable sur la page de l'exécution, et tableau reproduit dans le résumé du job.
+
+> *À compléter :* nombre de vulnérabilités `HIGH` / `CRITICAL` relevées dans le résumé du job.
+
+## Problèmes rencontrés
+
+| Problème | Cause | Solution |
+|---|---|---|
+| **SonarCloud** : note de sécurité C | Le `curl -L` qui télécharge Gitleaks pouvait suivre une redirection vers HTTP | `curl --proto "=https" --tlsv1.2` (l'archive était déjà vérifiée par SHA-256) |
+| **SonarCloud** : fonction trop complexe et regex lente dans `course.py` | Une seule grosse fonction ; la regex `FROM` pouvait faire du *backtracking* | Code découpé en petites fonctions ; `FROM` lu par découpage simple de la ligne |
+| `product-service / Java tests` échoue en 0 seconde | `wget: Failed to fetch …/apache-maven-3.9.9-bin.zip` : le Maven Wrapper n'a pas pu télécharger Maven depuis Maven Central (panne réseau sur les runners partagés) | Étape « Préparer Maven » qui fait jusqu'à 3 tentatives ; Maven reste ensuite en cache grâce à `setup-java` |
+| Commits moins lisibles | Les workflows sont partis dans le commit `docs:` au lieu d'un commit `ci:` séparé | Contenu correct ; seul le découpage pédagogique est moins clair |
+| Trivy trop lent en local | Téléchargement de sa base de données Java | Vérification faite en CI uniquement |
+
+## Bilan par critère
+
+| Critère | Points | Ce qui a été fait |
+|---|---:|---|
+| Actions et images de base immuables | 4 | 15 `uses:` par SHA, 5 `FROM` par digest, binaire Gitleaks vérifié |
+| Politique locale et Dependabot | 3 | `supply-chain-policy` (local + CI), Dependabot sur 4 écosystèmes |
+| SBOM SPDX associé au bon digest | 3 | Syft sur `image@digest` issu de Buildx, 3 SBOM, attestés |
+| Signature sans clé vérifiable | 3 | Cosign keyless, `cosign verify` avec identité exacte |
+| Provenance et attestation SBOM | 3 | `actions/attest` (SLSA v1 + SPDX), vérifiées par `gh attestation verify` |
+| Permissions minimales et vérification finale | 2 | Permissions par job, vérification avant Trivy |
+| Analyse argumentée des preuves | 2 | Partie 8 remplie avec les valeurs réelles |
